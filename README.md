@@ -118,7 +118,7 @@
 ---
 
 ## License
-MIT License — see [LICENSE](./LICENSE).
+Vortex Public Privacy-First License (Source-Available / Anti-Data-Theft / Share-Alike, with explicit MIT / GPLv3 grant for HardCPP / BeatSaberPlus / Multiplayer+) — see [LICENSE](./LICENSE) and [SECURITY.md](./SECURITY.md).
 
 ---
 
