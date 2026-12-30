@@ -2,10 +2,6 @@ using System;
 
 namespace BeatVoiceChat.Audio
 {
-    /// <summary>
-    /// Fast G.711 mu-law codec (float [-1, 1] <-> 8-bit mu-law byte).
-    /// Cuts voice bandwidth by 50% compared to 16-bit PCM with negligible CPU cost.
-    /// </summary>
     internal static class MuLawCodec
     {
         private const int Bias = 0x84;
@@ -43,25 +39,16 @@ namespace BeatVoiceChat.Audio
             return (byte)~(sign | (exponent << 4) | mantissa);
         }
 
-        public static float DecodeSample(byte muLawByte)
-        {
-            return DecodeTable[muLawByte] / 32768f;
-        }
-
         public static void Encode(ReadOnlySpan<float> input, byte[] output, int offset, int count)
         {
             for (int i = 0; i < count; i++)
-            {
                 output[offset + i] = EncodeSample(input[i]);
-            }
         }
 
         public static void Decode(byte[] input, int offset, int count, float[] output)
         {
             for (int i = 0; i < count; i++)
-            {
                 output[i] = DecodeTable[input[offset + i]] / 32768f;
-            }
         }
     }
 }

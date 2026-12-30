@@ -4,11 +4,12 @@
     <OutputType>Library</OutputType>
     <AssemblyName>BeatVoiceChat</AssemblyName>
     <RootNamespace>BeatVoiceChat</RootNamespace>
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <Version>1.0.1</Version>
+    <AssemblyVersion>1.0.1.0</AssemblyVersion>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <BeatSaberDir Condition="'$(BeatSaberDir)' == ''">D:\BSManager\BSInstances\Beat Saber</BeatSaberDir>
+    <MultiplayerCorePath Condition="'$(MultiplayerCorePath)' == ''">$(BeatSaberDir)\Plugins\MultiplayerCore.dll</MultiplayerCorePath>
     <DefineConstants Condition="Exists('$(BeatSaberDir)\Beat Saber_Data\Managed\BeatSaber.Multiplayer.Core.dll')">$(DefineConstants);BS_1_47</DefineConstants>
   </PropertyGroup>
 
@@ -22,7 +23,7 @@
     <Reference Include="IPA.Loader" HintPath="$(BeatSaberDir)\Beat Saber_Data\Managed\IPA.Loader.dll" Private="False" Condition="Exists('$(BeatSaberDir)\Beat Saber_Data\Managed\IPA.Loader.dll')" />
     <Reference Include="IPA.Loader" HintPath="$(BeatSaberDir)\IPA\Data\Managed\IPA.Loader.dll" Private="False" Condition="!Exists('$(BeatSaberDir)\Beat Saber_Data\Managed\IPA.Loader.dll') And Exists('$(BeatSaberDir)\IPA\Data\Managed\IPA.Loader.dll')" />
     <Reference Include="SiraUtil" HintPath="$(BeatSaberDir)\Plugins\SiraUtil.dll" Private="False" />
-    <Reference Include="MultiplayerCore" HintPath="$(BeatSaberDir)\Plugins\MultiplayerCore.dll" Private="False" />
+    <Reference Include="MultiplayerCore" HintPath="$(MultiplayerCorePath)" Private="False" />
     <Reference Include="BSML" HintPath="$(BeatSaberDir)\Plugins\BSML.dll" Private="False" />
     <Reference Include="BeatSaber.Multiplayer.Core" HintPath="$(BeatSaberDir)\Beat Saber_Data\Managed\BeatSaber.Multiplayer.Core.dll" Private="False" Condition="Exists('$(BeatSaberDir)\Beat Saber_Data\Managed\BeatSaber.Multiplayer.Core.dll')" />
     <Reference Include="BGNetCore" HintPath="$(BeatSaberDir)\Beat Saber_Data\Managed\BGNetCore.dll" Private="False" Condition="Exists('$(BeatSaberDir)\Beat Saber_Data\Managed\BGNetCore.dll')" />

@@ -3,7 +3,7 @@
   "id": "BeatVoiceChat",
   "name": "BeatVoiceChat",
   "author": "Vortex",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "In-game multiplayer voice chat for Beat Saber 1.47.0 with per-player volume, mute, and microphone device selection.",
   "gameVersion": "1.47.0",
   "dependsOn": {

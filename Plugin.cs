@@ -1,5 +1,6 @@
 using BeatVoiceChat.Audio;
 using BeatVoiceChat.Configuration;
+using BeatVoiceChat.Networking;
 using BeatVoiceChat.UI;
 using IPA;
 using IPA.Config;
@@ -19,11 +20,13 @@ namespace BeatVoiceChat
         {
             Log = logger;
             PluginConfig.Instance = conf.Generated<PluginConfig>();
+            PluginConfig.Instance.ScrubLegacyPlaintextPlayerIds();
 
             zenjector.UseLogger(logger);
 
             zenjector.Install(Location.App, container =>
             {
+                container.BindInterfacesAndSelfTo<VoiceCrypto>().AsSingle();
                 container.BindInterfacesAndSelfTo<VoiceManager>().AsSingle();
             });
 

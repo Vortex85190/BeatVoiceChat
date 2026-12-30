@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
 using BeatVoiceChat.Configuration;
 using BeatVoiceChat.Networking;
 using MultiplayerCore.Networking;
@@ -13,10 +14,11 @@ using SessionMgr = IBeatSaberMultiplayerSessionManager;
 #else
 using SessionMgr = IMultiplayerSessionManager;
 #endif
+using PlayerType = IConnectedPlayer;
 
 namespace BeatVoiceChat.Audio
 {
-    public readonly struct RemotePlayerVoiceInfo
+    internal readonly struct RemotePlayerVoiceInfo
     {
         public readonly string UserId;
         public readonly string UserName;
@@ -37,16 +39,21 @@ namespace BeatVoiceChat.Audio
     internal sealed class VoiceManager : IInitializable, ITickable, IDisposable
     {
         private const int TargetSampleRate = 16000;
-        private const int FrameSamples = 320; // 20 ms at 16 kHz
+        private const int FrameSamples = 320;
+        private const int MaxRemotePlayers = 32;
 
         private readonly SessionMgr _sessionManager;
         private readonly MpPacketSerializer _packetSerializer;
+        private readonly SenderGuard _guard = new SenderGuard();
+        private readonly byte[] _plainBuffer = new byte[VoicePacket.MaxFrameBytes];
+        private readonly VoiceCrypto _crypto;
         private readonly SiraLog _log;
 
-        private readonly Dictionary<string, VoicePlayer> _players = new();
+        private readonly Dictionary<string, VoicePlayer> _players = new(StringComparer.Ordinal);
         private readonly List<float> _resampleBuffer = new(2048);
         private readonly float[] _frameFloat = new float[FrameSamples];
         private readonly byte[] _frameEncoded = new byte[FrameSamples];
+        private readonly byte[] _frameEncrypted = new byte[VoiceCrypto.MaxEnvelopeBytes];
         private readonly float[] _decodeBuffer = new float[VoicePacket.MaxFrameBytes];
 
         private GameObject? _rootObject;
@@ -58,21 +65,29 @@ namespace BeatVoiceChat.Audio
         private uint _sequence;
         private float _vadHangoverTimer;
         private float _resampleAccum;
+        private bool _wasTransmitting;
+        private bool _localMicTestActive;
 
         public float CurrentMicLevel { get; private set; }
         public bool IsTransmitting { get; private set; }
+        public bool IsMicCapturing => _micClip != null;
         public bool IsInMultiplayerSession => _sessionManager.isConnected;
+        public bool IsE2eeEnabled => _crypto.IsEnabled;
+        public bool LocalMicTestActive => _localMicTestActive;
 
         public event Action? PlayersChanged;
 
         public VoiceManager(
             SessionMgr sessionManager,
             MpPacketSerializer packetSerializer,
+            VoiceCrypto crypto,
             SiraLog log)
         {
             _sessionManager = sessionManager;
             _packetSerializer = packetSerializer;
+            _crypto = crypto;
             _log = log;
+            _sequence = GenerateRandomSequence();
         }
 
         public void Initialize()
@@ -81,14 +96,13 @@ namespace BeatVoiceChat.Audio
             UnityEngine.Object.DontDestroyOnLoad(_rootObject);
 
             _packetSerializer.RegisterCallback<VoicePacket>(OnVoicePacketReceived);
+            _packetSerializer.RegisterCallback<EncryptedVoicePacket>(OnEncryptedVoicePacketReceived);
             _sessionManager.playerConnectedEvent += OnPlayerConnected;
             _sessionManager.playerDisconnectedEvent += OnPlayerDisconnected;
             _sessionManager.disconnectedEvent += OnSessionDisconnected;
 
-            if (PluginConfig.Instance.Enabled)
-            {
-                StartMicrophone();
-            }
+            // Privacy: NEVER start capturing the microphone outside a multiplayer session (unless user enables local test)
+            SyncMicrophoneState();
 
             _log.Info("BeatVoiceChat VoiceManager initialized.");
         }
@@ -98,21 +112,37 @@ namespace BeatVoiceChat.Audio
             StopMicrophone();
 
             _packetSerializer.UnregisterCallback<VoicePacket>();
+            _packetSerializer.UnregisterCallback<EncryptedVoicePacket>();
             _sessionManager.playerConnectedEvent -= OnPlayerConnected;
             _sessionManager.playerDisconnectedEvent -= OnPlayerDisconnected;
             _sessionManager.disconnectedEvent -= OnSessionDisconnected;
 
-            foreach (var vp in _players.Values)
-            {
-                if (vp != null) UnityEngine.Object.Destroy(vp.gameObject);
-            }
-            _players.Clear();
+            ClearAllPlayers();
+            _guard.Clear();
+            Array.Clear(_decodeBuffer, 0, _decodeBuffer.Length);
+            Array.Clear(_plainBuffer, 0, _plainBuffer.Length);
 
             if (_rootObject != null)
             {
                 UnityEngine.Object.Destroy(_rootObject);
                 _rootObject = null;
             }
+        }
+
+        public void SetRoomPassphrase(string? passphrase)
+        {
+            _crypto.SetPassphrase(passphrase);
+            ClearCaptureBuffers();
+            _guard.Clear();
+            _sequence = GenerateRandomSequence();
+        }
+
+        public string GetRoomPassphraseForUi() => _crypto.GetPassphraseForUi();
+
+        public void SetLocalMicTestActive(bool active)
+        {
+            _localMicTestActive = active;
+            SyncMicrophoneState();
         }
 
         public static List<string> GetAvailableMicrophones()
@@ -136,9 +166,24 @@ namespace BeatVoiceChat.Audio
         public void RestartMicrophone()
         {
             StopMicrophone();
-            if (PluginConfig.Instance.Enabled)
+            SyncMicrophoneState();
+        }
+
+        public void SyncMicrophoneState()
+        {
+            bool shouldCapture =
+                PluginConfig.Instance.Enabled &&
+                !PluginConfig.Instance.SelfMuted &&
+                (_sessionManager.isConnected || _localMicTestActive);
+
+            if (shouldCapture)
             {
-                StartMicrophone();
+                if (_micClip == null)
+                    StartMicrophone();
+            }
+            else if (_micClip != null)
+            {
+                StopMicrophone();
             }
         }
 
@@ -148,10 +193,7 @@ namespace BeatVoiceChat.Audio
             {
                 var devices = Microphone.devices;
                 if (devices == null || devices.Length == 0)
-                {
-                    _log.Warn("No microphone devices found.");
                     return;
-                }
 
                 string configured = PluginConfig.Instance.MicrophoneDevice;
                 string? targetDevice = null;
@@ -166,33 +208,25 @@ namespace BeatVoiceChat.Audio
                 int freq = 48000;
                 if (minFreq > 0 && maxFreq > 0)
                 {
-                    if (TargetSampleRate >= minFreq && TargetSampleRate <= maxFreq)
-                        freq = TargetSampleRate;
-                    else
-                        freq = Math.Clamp(48000, minFreq, maxFreq);
+                    freq = (TargetSampleRate >= minFreq && TargetSampleRate <= maxFreq)
+                        ? TargetSampleRate
+                        : Math.Clamp(48000, minFreq, maxFreq);
                 }
 
                 _micClip = Microphone.Start(targetDevice, true, 1, freq);
-                if (_micClip == null)
-                {
-                    _log.Warn($"Microphone.Start returned null for '{targetDevice ?? "Default"}'.");
-                    return;
-                }
+                if (_micClip == null) return;
 
                 _activeMicDevice = targetDevice;
                 _micSampleRate = _micClip.frequency > 0 ? _micClip.frequency : freq;
                 _lastMicPos = 0;
-                _resampleBuffer.Clear();
-                _resampleAccum = 0f;
+                ClearCaptureBuffers();
 
                 if (_micReadBuffer.Length < _micSampleRate)
                     _micReadBuffer = new float[_micSampleRate];
-
-                _log.Info($"Microphone started: '{targetDevice ?? "Default"}' @ {_micSampleRate} Hz");
             }
             catch (Exception ex)
             {
-                _log.Error($"Failed to start microphone: {ex}");
+                _log.Error($"Failed to start microphone: {ex.Message}");
             }
         }
 
@@ -207,28 +241,40 @@ namespace BeatVoiceChat.Audio
                     _micClip = null;
                 }
             }
-            catch (Exception ex)
-            {
-                _log.Warn($"Error stopping microphone: {ex.Message}");
-            }
+            catch { }
 
             _activeMicDevice = null;
             CurrentMicLevel = 0f;
             IsTransmitting = false;
+            _wasTransmitting = false;
+            ClearCaptureBuffers();
+        }
+
+        private void ClearCaptureBuffers()
+        {
+            _resampleBuffer.Clear();
+            _resampleAccum = 0f;
+            _vadHangoverTimer = 0f;
+            Array.Clear(_frameFloat, 0, _frameFloat.Length);
+            Array.Clear(_frameEncoded, 0, _frameEncoded.Length);
+            Array.Clear(_frameEncrypted, 0, _frameEncrypted.Length);
+            Array.Clear(_micReadBuffer, 0, _micReadBuffer.Length);
+        }
+
+        private static uint GenerateRandomSequence()
+        {
+            byte[] b = new byte[4];
+            using var rng = RandomNumberGenerator.Create();
+            rng.GetBytes(b);
+            return BitConverter.ToUInt32(b, 0);
         }
 
         public void Tick()
         {
-            if (!PluginConfig.Instance.Enabled)
-            {
-                if (_micClip != null) StopMicrophone();
-                return;
-            }
+            SyncMicrophoneState();
 
             if (_micClip == null || !Microphone.IsRecording(_activeMicDevice))
-            {
                 return;
-            }
 
             int currentPos = Microphone.GetPosition(_activeMicDevice);
             if (currentPos < 0 || currentPos == _lastMicPos)
@@ -250,23 +296,13 @@ namespace BeatVoiceChat.Audio
             float gain = PluginConfig.Instance.MicGain;
             float sumSq = 0f;
             int channels = _micClip.channels > 0 ? _micClip.channels : 1;
-
-            // Downmix to mono & resample to TargetSampleRate (16 kHz)
             float ratio = (float)_micSampleRate / TargetSampleRate;
             int monoFrames = samplesAvailable / channels;
 
             for (int i = 0; i < monoFrames; i++)
             {
-                float s = _micReadBuffer[i * channels] * gain;
-                s = Math.Clamp(s, -1f, 1f);
+                float s = Math.Clamp(_micReadBuffer[i * channels] * gain, -1f, 1f);
                 sumSq += s * s;
-
-                _resampleAccum += 1f;
-                if (_resampleAccum >= ratio)
-                {
-                    _resampleAccum -= ratio;
-                    _resampleBuffer.Add(s);
-                }
             }
 
             float rms = monoFrames > 0 ? Mathf.Sqrt(sumSq / monoFrames) : 0f;
@@ -290,20 +326,74 @@ namespace BeatVoiceChat.Audio
                 }
             }
 
-            IsTransmitting = shouldTransmit;
+            // Never retain audio samples across muted/unmuted, PTT, or session boundaries!
+            if (!shouldTransmit)
+            {
+                if (_wasTransmitting || _resampleBuffer.Count > 0)
+                    ClearCaptureBuffers();
+                else
+                    Array.Clear(_micReadBuffer, 0, Math.Min(samplesAvailable, _micReadBuffer.Length));
+
+                IsTransmitting = false;
+                _wasTransmitting = false;
+                return;
+            }
+
+            if (!_wasTransmitting)
+            {
+                _resampleBuffer.Clear();
+                _resampleAccum = 0f;
+            }
+
+            _wasTransmitting = true;
+            IsTransmitting = true;
+
+            for (int i = 0; i < monoFrames; i++)
+            {
+                float s = Math.Clamp(_micReadBuffer[i * channels] * gain, -1f, 1f);
+                _resampleAccum += 1f;
+                if (_resampleAccum >= ratio)
+                {
+                    _resampleAccum -= ratio;
+                    _resampleBuffer.Add(s);
+                }
+            }
+
+            // Immediately wipe raw capture read buffer
+            Array.Clear(_micReadBuffer, 0, Math.Min(samplesAvailable, _micReadBuffer.Length));
 
             while (_resampleBuffer.Count >= FrameSamples)
             {
-                if (shouldTransmit)
+                for (int i = 0; i < FrameSamples; i++)
+                    _frameFloat[i] = _resampleBuffer[i];
+
+                MuLawCodec.Encode(_frameFloat, _frameEncoded, 0, FrameSamples);
+                uint seq = _sequence++;
+
+                if (_crypto.IsEnabled)
                 {
-                    for (int i = 0; i < FrameSamples; i++)
-                        _frameFloat[i] = _resampleBuffer[i];
-
-                    MuLawCodec.Encode(_frameFloat, _frameEncoded, 0, FrameSamples);
-
+                    string localUserId = _sessionManager.localPlayer?.userId ?? string.Empty;
+                    if (_crypto.TryEncrypt(
+                            _frameEncoded, 0, FrameSamples,
+                            localUserId, seq, TargetSampleRate,
+                            _frameEncrypted, out int envLen))
+                    {
+                        var packet = new EncryptedVoicePacket
+                        {
+                            Sequence = seq,
+                            SampleRate = TargetSampleRate,
+                            Data = _frameEncrypted,
+                            DataLength = envLen
+                        };
+                        _sessionManager.SendUnreliable(packet);
+                        Array.Clear(_frameEncrypted, 0, envLen);
+                    }
+                }
+                else
+                {
                     var packet = new VoicePacket
                     {
-                        Sequence = _sequence++,
+                        Sequence = seq,
                         SampleRate = TargetSampleRate,
                         Data = _frameEncoded,
                         DataLength = FrameSamples
@@ -311,6 +401,8 @@ namespace BeatVoiceChat.Audio
                     _sessionManager.SendUnreliable(packet);
                 }
 
+                Array.Clear(_frameFloat, 0, _frameFloat.Length);
+                Array.Clear(_frameEncoded, 0, _frameEncoded.Length);
                 _resampleBuffer.RemoveRange(0, FrameSamples);
             }
         }
@@ -326,82 +418,186 @@ namespace BeatVoiceChat.Audio
                 if (leftHand.isValid && leftHand.TryGetFeatureValue(CommonUsages.secondaryButton, out bool yPressed) && yPressed)
                     return true;
             }
-            catch
-            {
-            }
+            catch { }
 
             return false;
         }
 
-        private void OnVoicePacketReceived(VoicePacket packet, IConnectedPlayer sender)
+        private bool IsCurrentLobbyPlayer(string userId)
         {
-            if (!PluginConfig.Instance.Enabled || PluginConfig.Instance.MuteAllRemote)
-                return;
-
-            if (sender == null || sender.isMe || packet.DataLength <= 0)
-                return;
-
-            var player = GetOrCreateVoicePlayer(sender);
-            if (player.Muted)
-                return;
-
-            int count = Math.Min(packet.DataLength, _decodeBuffer.Length);
-            MuLawCodec.Decode(packet.Data, 0, count, _decodeBuffer);
-            player.PushSamples(_decodeBuffer, count, packet.SampleRate);
+            var connected = _sessionManager.connectedPlayers;
+            if (connected == null) return false;
+            for (int i = 0; i < connected.Count; i++)
+            {
+                var p = connected[i];
+                if (p != null && !p.isMe && p.isConnected && string.Equals(p.userId, userId, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
         }
 
-        private VoicePlayer GetOrCreateVoicePlayer(IConnectedPlayer connectedPlayer)
+        private bool ValidateIncoming(PlayerType sender, byte[]? data, int dataLength, ushort sampleRate, uint sequence)
         {
+            if (!PluginConfig.Instance.Enabled || PluginConfig.Instance.MuteAllRemote || !_sessionManager.isConnected)
+                return false;
+
+            if (sender == null || sender.isMe || !sender.isConnected || string.IsNullOrEmpty(sender.userId))
+                return false;
+
+            if (data == null || dataLength <= 0 || dataLength > data.Length ||
+                sampleRate < VoicePacket.MinSampleRate || sampleRate > VoicePacket.MaxSampleRate)
+                return false;
+
+            // Verify sender genuinely belongs to the current active lobby
+            if (!IsCurrentLobbyPlayer(sender.userId))
+                return false;
+
+            // Per-sender flood protection + read-only replay pre-check BEFORE decode/decrypt
+            if (!_guard.AllowRate(sender.userId))
+                return false;
+            if (!_guard.IsSequenceAcceptable(sender.userId, sequence))
+                return false;
+
+            return true;
+        }
+
+        private void OnVoicePacketReceived(VoicePacket packet, PlayerType sender)
+        {
+            // Strict no-downgrade: while an E2EE room code is active, ALL plaintext frames are dropped
+            if (_crypto.IsEnabled || packet == null)
+                return;
+
+            try
+            {
+                if (!ValidateIncoming(sender, packet.Data, packet.DataLength, packet.SampleRate, packet.Sequence))
+                    return;
+
+                _guard.RecordSequence(sender.userId, packet.Sequence);
+                PushDecoded(sender, packet.Data, packet.DataLength, packet.SampleRate);
+            }
+            finally
+            {
+                if (packet.Data != null && packet.Data.Length > 0)
+                    Array.Clear(packet.Data, 0, packet.Data.Length);
+            }
+        }
+
+        private void OnEncryptedVoicePacketReceived(EncryptedVoicePacket packet, PlayerType sender)
+        {
+            // Encrypted frames are only meaningful while the same room code is active locally
+            if (!_crypto.IsEnabled || packet == null)
+                return;
+
+            try
+            {
+                if (!ValidateIncoming(sender, packet.Data, packet.DataLength, packet.SampleRate, packet.Sequence))
+                    return;
+
+                if (!_crypto.TryDecrypt(
+                        packet.Data, 0, packet.DataLength,
+                        sender.userId, packet.Sequence, packet.SampleRate,
+                        _plainBuffer, out int plainLen))
+                {
+                    return;
+                }
+
+                // Advance anti-replay window ONLY after HMAC authentication succeeds (prevents forged-seq DoS)
+                _guard.RecordSequence(sender.userId, packet.Sequence);
+                PushDecoded(sender, _plainBuffer, plainLen, packet.SampleRate);
+            }
+            finally
+            {
+                Array.Clear(_plainBuffer, 0, _plainBuffer.Length);
+                if (packet.Data != null && packet.Data.Length > 0)
+                    Array.Clear(packet.Data, 0, packet.Data.Length);
+            }
+        }
+
+        private void PushDecoded(PlayerType sender, byte[] data, int length, ushort sampleRate)
+        {
+            var player = GetOrCreateVoicePlayer(sender);
+            if (player == null || player.Muted)
+                return;
+
+            int count = Math.Min(length, _decodeBuffer.Length);
+            MuLawCodec.Decode(data, 0, count, _decodeBuffer);
+            player.PushSamples(_decodeBuffer, count, sampleRate);
+            Array.Clear(_decodeBuffer, 0, count);
+        }
+
+        private VoicePlayer? GetOrCreateVoicePlayer(PlayerType connectedPlayer)
+        {
+            if (string.IsNullOrEmpty(connectedPlayer.userId))
+                return null;
+
             if (_players.TryGetValue(connectedPlayer.userId, out var existing) && existing != null)
             {
-                existing.UserName = connectedPlayer.userName;
+                existing.UserName = connectedPlayer.userName ?? string.Empty;
                 return existing;
             }
 
-            var go = new GameObject($"VoicePlayer_{connectedPlayer.userName}_{connectedPlayer.userId}");
+            if (_players.Count >= MaxRemotePlayers)
+                return null;
+
+            // Do NOT embed raw userName or userId inside Unity GameObject names
+            string anonTag = PluginConfig.HashUserId(connectedPlayer.userId).Substring(0, 12);
+            var go = new GameObject($"VoicePlayer_{anonTag}");
             if (_rootObject != null)
                 go.transform.SetParent(_rootObject.transform, false);
             else
                 UnityEngine.Object.DontDestroyOnLoad(go);
 
             var vp = go.AddComponent<VoicePlayer>();
-            vp.Setup(connectedPlayer.userId, connectedPlayer.userName);
+            vp.Setup(connectedPlayer.userId, connectedPlayer.userName ?? string.Empty);
 
-            var cfg = PluginConfig.Instance.GetOrCreatePlayerSettings(connectedPlayer.userId);
-            vp.Volume = PluginConfig.Instance.MasterVolume * cfg.Volume;
-            vp.Muted = PluginConfig.Instance.MuteAllRemote || cfg.Muted;
+            // Read-only lookup: never records encountered players' IDs to disk unless user edits them
+            var (vol, muted) = PluginConfig.Instance.GetPlayerSettingsSnapshot(connectedPlayer.userId);
+            vp.Volume = PluginConfig.Instance.MasterVolume * vol;
+            vp.Muted = PluginConfig.Instance.MuteAllRemote || muted;
 
             _players[connectedPlayer.userId] = vp;
             return vp;
         }
 
-        private void OnPlayerConnected(IConnectedPlayer player)
+        private void OnPlayerConnected(PlayerType player)
         {
-            if (player != null && !player.isMe)
+            if (player != null && !player.isMe && !string.IsNullOrEmpty(player.userId))
             {
                 GetOrCreateVoicePlayer(player);
                 PlayersChanged?.Invoke();
             }
         }
 
-        private void OnPlayerDisconnected(IConnectedPlayer player)
+        private void OnPlayerDisconnected(PlayerType player)
         {
-            if (player != null && _players.TryGetValue(player.userId, out var vp))
+            if (player != null && !string.IsNullOrEmpty(player.userId))
             {
-                if (vp != null) UnityEngine.Object.Destroy(vp.gameObject);
-                _players.Remove(player.userId);
+                _guard.Remove(player.userId);
+                if (_players.TryGetValue(player.userId, out var vp))
+                {
+                    if (vp != null) UnityEngine.Object.Destroy(vp.gameObject);
+                    _players.Remove(player.userId);
+                }
                 PlayersChanged?.Invoke();
             }
         }
 
         private void OnSessionDisconnected(DisconnectedReason reason)
         {
+            StopMicrophone();
+            ClearAllPlayers();
+            _guard.Clear();
+            _sequence = GenerateRandomSequence();
+            PlayersChanged?.Invoke();
+        }
+
+        private void ClearAllPlayers()
+        {
             foreach (var vp in _players.Values)
             {
                 if (vp != null) UnityEngine.Object.Destroy(vp.gameObject);
             }
             _players.Clear();
-            PlayersChanged?.Invoke();
         }
 
         public List<RemotePlayerVoiceInfo> GetConnectedPlayers()
@@ -413,15 +609,15 @@ namespace BeatVoiceChat.Audio
 
             foreach (var p in connected)
             {
-                if (p == null || p.isMe) continue;
+                if (p == null || p.isMe || string.IsNullOrEmpty(p.userId)) continue;
                 var vp = GetOrCreateVoicePlayer(p);
-                var cfg = PluginConfig.Instance.GetOrCreatePlayerSettings(p.userId);
+                var (vol, muted) = PluginConfig.Instance.GetPlayerSettingsSnapshot(p.userId);
                 result.Add(new RemotePlayerVoiceInfo(
                     p.userId,
-                    p.userName,
-                    vp.IsSpeaking,
-                    cfg.Volume,
-                    cfg.Muted));
+                    p.userName ?? string.Empty,
+                    vp != null && vp.IsSpeaking,
+                    vol,
+                    muted));
             }
             return result;
         }
@@ -429,26 +625,18 @@ namespace BeatVoiceChat.Audio
         public void SetPlayerVolume(string userId, float volume)
         {
             volume = Math.Clamp(volume, 0f, 2f);
-            var cfg = PluginConfig.Instance.GetOrCreatePlayerSettings(userId);
-            cfg.Volume = volume;
-            PluginConfig.Instance.Changed();
+            PluginConfig.Instance.SetPlayerVolume(userId, volume);
 
             if (_players.TryGetValue(userId, out var vp) && vp != null)
-            {
                 vp.Volume = PluginConfig.Instance.MasterVolume * volume;
-            }
         }
 
         public void SetPlayerMuted(string userId, bool muted)
         {
-            var cfg = PluginConfig.Instance.GetOrCreatePlayerSettings(userId);
-            cfg.Muted = muted;
-            PluginConfig.Instance.Changed();
+            PluginConfig.Instance.SetPlayerMuted(userId, muted);
 
             if (_players.TryGetValue(userId, out var vp) && vp != null)
-            {
                 vp.Muted = PluginConfig.Instance.MuteAllRemote || muted;
-            }
         }
 
         public void RefreshAllPlayerVolumes()
@@ -456,9 +644,9 @@ namespace BeatVoiceChat.Audio
             foreach (var kv in _players)
             {
                 if (kv.Value == null) continue;
-                var cfg = PluginConfig.Instance.GetOrCreatePlayerSettings(kv.Key);
-                kv.Value.Volume = PluginConfig.Instance.MasterVolume * cfg.Volume;
-                kv.Value.Muted = PluginConfig.Instance.MuteAllRemote || cfg.Muted;
+                var (vol, muted) = PluginConfig.Instance.GetPlayerSettingsSnapshot(kv.Key);
+                kv.Value.Volume = PluginConfig.Instance.MasterVolume * vol;
+                kv.Value.Muted = PluginConfig.Instance.MuteAllRemote || muted;
             }
         }
     }
